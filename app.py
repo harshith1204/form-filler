@@ -41,7 +41,7 @@ PLAN_SCHEMA = {
 }
 
 
-def extract_plan_from_image(image_file, lang: str = "eng") -> Dict[str, Any]:
+def extract_plan_from_image(image_file, lang: str = "eng", backend: str = "easyocr") -> Dict[str, Any]:
     """Extract plan details from an uploaded image."""
     # Save uploaded file to temp location
     with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp_file:
@@ -50,7 +50,7 @@ def extract_plan_from_image(image_file, lang: str = "eng") -> Dict[str, Any]:
     
     try:
         # Extract text using OCR
-        ocr_text = image_to_text(tmp_path, lang=lang)
+        ocr_text = image_to_text(tmp_path, lang=lang, backend=backend)
         
         # Use Groq to extract structured data
         groq_client = GroqJSONClient()
@@ -143,6 +143,12 @@ def main():
         )
         
         st.markdown("---")
+        ocr_backend = st.selectbox(
+            "OCR Backend",
+            options=["easyocr", "tesseract"],
+            index=0,
+            help="Choose OCR engine. EasyOCR is more accurate on photos and scans."
+        )
         st.markdown("### 📋 Extracted Fields")
         st.markdown("""
         - Scheme Name
@@ -198,7 +204,7 @@ def main():
                     uploaded_file.seek(0)
                 
                 # Extract plan details
-                result = extract_plan_from_image(uploaded_file, lang=lang)
+                result = extract_plan_from_image(uploaded_file, lang=lang, backend=ocr_backend)
                 st.session_state.extraction_results.append(result)
                 
                 # Update progress
