@@ -5,11 +5,12 @@ import tempfile
 from typing import Any, Dict, List
 
 import streamlit as st
-from PIL import Image
+from typing import Optional
 
-from ocr import image_to_text
+from ocr import pdf_pages_to_texts
 from groq_client import GroqJSONClient
 from dotenv import load_dotenv
+from pipeline import OcrRagPipeline
 
 load_dotenv()
 
@@ -41,34 +42,38 @@ PLAN_SCHEMA = {
 }
 
 
-def extract_plan_from_image(image_file, lang: str = "eng") -> Dict[str, Any]:
-    """Extract plan details from an uploaded image."""
+def extract_plan_from_pdf(pdf_file, lang: str = "eng", index_pipeline: Optional[OcrRagPipeline] = None) -> Dict[str, Any]:
+    """Extract plan details from an uploaded PDF and optionally index chunks."""
     # Save uploaded file to temp location
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp_file:
-        tmp_file.write(image_file.read())
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp_file:
+        tmp_file.write(pdf_file.read())
         tmp_path = tmp_file.name
-    
+
     try:
-        # Extract text using OCR
-        ocr_text = image_to_text(tmp_path, lang=lang)
-        
+        # Extract text using PDF text extraction with OCR fallback per page
+        page_texts = pdf_pages_to_texts(tmp_path, lang=lang)
+        ocr_text = "\n\n".join([f"--- Page {i+1} ---\n{t}" for i, t in enumerate(page_texts)])
+
         # Use Groq to extract structured data
         groq_client = GroqJSONClient()
         plan_data = groq_client.extract_json(ocr_text, PLAN_SCHEMA)
-        
+
+        # Index into vector store with recursive chunking
+        if index_pipeline is not None:
+            index_pipeline.index_pdfs([tmp_path], lang=lang)
+
         return {
             "success": True,
             "plan_data": plan_data,
-            "ocr_text": ocr_text
+            "ocr_text": ocr_text,
         }
     except Exception as e:
         return {
             "success": False,
             "error": str(e),
-            "ocr_text": ""
+            "ocr_text": "",
         }
     finally:
-        # Clean up temp file
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
@@ -126,10 +131,10 @@ def main():
         layout="wide"
     )
     
-    st.title("📄 Plan Details Extractor")
+    st.title("📄 Plan Details Extractor (PDF)")
     st.markdown("""
-    Upload images containing plan details, and this tool will automatically extract 
-    structured information using OCR and AI-powered text extraction.
+    Upload PDF files containing plan details, and this tool will automatically extract 
+    structured information using lightweight PDF text extraction with OCR fallback, then index it for search.
     """)
     
     # Sidebar for configuration
@@ -139,7 +144,7 @@ def main():
             "OCR Language",
             options=["eng", "spa", "fra", "deu", "hin"],
             index=0,
-            help="Select the language of the text in your images"
+            help="Select the language of the text in your PDFs"
         )
         
         st.markdown("---")
@@ -164,10 +169,10 @@ def main():
     
     # File uploader
     uploaded_files = st.file_uploader(
-        "Upload Plan Images",
-        type=["png", "jpg", "jpeg", "bmp", "tiff"],
+        "Upload Plan PDFs",
+        type=["pdf"],
         accept_multiple_files=True,
-        help="Upload one or more images containing plan details"
+        help="Upload one or more PDF files containing plan details"
     )
     
     if uploaded_files:
@@ -182,23 +187,21 @@ def main():
             
             st.session_state.extraction_results = []
             
+            # Initialize vector index pipeline once
+            rag_pipeline = OcrRagPipeline()
+
             # Progress bar
             progress_bar = st.progress(0)
             status_text = st.empty()
             
             for idx, uploaded_file in enumerate(uploaded_files):
-                status_text.text(f"Processing {uploaded_file.name}...")
-                
-                # Display image
-                with st.expander(f"🖼️ Image {idx + 1}: {uploaded_file.name}"):
-                    image = Image.open(uploaded_file)
-                    st.image(image, caption=uploaded_file.name, use_container_width=True)
-                    
-                    # Reset file pointer for processing
-                    uploaded_file.seek(0)
-                
-                # Extract plan details
-                result = extract_plan_from_image(uploaded_file, lang=lang)
+                status_text.text(f"Processing and indexing {uploaded_file.name}...")
+
+                # Reset file pointer for processing (Streamlit may have advanced it)
+                uploaded_file.seek(0)
+
+                # Extract plan details from PDF and index to vector store
+                result = extract_plan_from_pdf(uploaded_file, lang=lang, index_pipeline=rag_pipeline)
                 st.session_state.extraction_results.append(result)
                 
                 # Update progress
@@ -222,7 +225,7 @@ def main():
                     display_plan_details(result["plan_data"], idx)
                     
                     # Show OCR text in expander
-                    with st.expander(f"📝 View Raw OCR Text (Plan {idx + 1})"):
+                    with st.expander(f"📝 View Extracted Text (Plan {idx + 1})"):
                         st.text_area(
                             "OCR Output",
                             value=result.get("ocr_text", ""),

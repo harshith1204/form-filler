@@ -11,4 +11,5 @@ numpy>=1.26.0
 orjson>=3.10.3
 rich>=13.7.1
 streamlit>=1.28.0
+PyMuPDF>=1.24.0
 
