@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Tuple
@@ -21,21 +22,72 @@ class OCRChunk:
     metadata: Dict[str, Any]
 
 
-def _split_text(text: str, max_chars: int = 800) -> List[str]:
+def _split_text(text: str) -> List[str]:
+    """
+    Sentence-aware overlapping chunking tuned for embeddings.
+
+    Environment variables:
+      - CHUNK_MAX_CHARS (default: 1000)
+      - CHUNK_OVERLAP_CHARS (default: 200)
+    """
+    max_chars = int(os.getenv("CHUNK_MAX_CHARS", "1000"))
+    overlap_chars = int(os.getenv("CHUNK_OVERLAP_CHARS", "200"))
+
+    # Normalize weird whitespace while preserving paragraph breaks
+    normalized = text.replace("\r", "")
+    # collapse 3+ newlines to 2 to mark paragraphs
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    # turn single newlines into spaces to avoid mid-line hard breaks
+    normalized = re.sub(r"(?<!\n)\n(?!\n)", " ", normalized)
+    normalized = re.sub(r"[\t\f\v]+", " ", normalized)
+    normalized = re.sub(r"  +", " ", normalized)
+    normalized = normalized.strip()
+
+    # Split into sentences (simple heuristic)
+    # Keep delimiters by splitting on boundary after punctuation + space/newline
+    sentences = re.split(r"(?<=[\.\!\?…])\s+", normalized)
+    sentences = [s.strip() for s in sentences if s and s.strip()]
+
     chunks: List[str] = []
-    buf: List[str] = []
-    current = 0
-    for line in text.splitlines():
-        if current + len(line) + 1 > max_chars:
-            chunks.append("\n".join(buf).strip())
-            buf = [line]
-            current = len(line)
-        else:
-            buf.append(line)
-            current += len(line) + 1
-    if buf:
-        chunks.append("\n".join(buf).strip())
-    return [c for c in chunks if c]
+    current_sentences: List[str] = []
+    current_len = 0
+
+    def flush_current() -> None:
+        nonlocal current_sentences, current_len
+        if not current_sentences:
+            return
+        chunk_text = " ".join(current_sentences).strip()
+        if chunk_text:
+            chunks.append(chunk_text)
+        current_sentences = []
+        current_len = 0
+
+    def seed_with_overlap_from(last_chunk: str) -> None:
+        nonlocal current_sentences, current_len
+        if overlap_chars <= 0 or not last_chunk:
+            return
+        # Take tail portion by characters and re-split into short sentences
+        tail = last_chunk[-overlap_chars:]
+        tail = tail.lstrip()
+        # Break tail roughly by sentence ends to avoid cutting words
+        tail_sents = re.split(r"(?<=[\.\!\?…])\s+", tail)
+        tail_sents = [s.strip() for s in tail_sents if s.strip()]
+        if tail_sents:
+            current_sentences = tail_sents
+            current_len = sum(len(s) + 1 for s in current_sentences)
+
+    for sent in sentences:
+        if current_len + len(sent) + 1 > max_chars and current_sentences:
+            # finalize previous chunk
+            flush_current()
+            # seed next with overlap from previous chunk
+            seed_with_overlap_from(chunks[-1])
+        current_sentences.append(sent)
+        current_len += len(sent) + 1
+
+    flush_current()
+    # Filter empties
+    return [c for c in chunks if c and c.strip()]
 
 
 class OcrRagPipeline:
@@ -49,12 +101,12 @@ class OcrRagPipeline:
         self.store.load()
         self.llm = GroqJSONClient()
 
-    def index_images(self, image_paths: List[str], lang: str | None = None) -> List[Document]:
+    def index_images(self, image_paths: List[str], lang: str | None = None, backend: str | None = None) -> List[Document]:
         lang_code = lang or os.getenv("OCR_LANG", "eng")
         documents: List[Document] = []
         texts: List[str] = []
         for path in image_paths:
-            raw = image_to_text(path, lang=lang_code)
+            raw = image_to_text(path, lang=lang_code, backend=backend)
             for chunk in _split_text(raw):
                 doc = Document(
                     id=str(uuid.uuid4()),
