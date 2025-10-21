@@ -7,7 +7,7 @@ from typing import Any, Dict, Iterable, List, Tuple
 
 import numpy as np
 from dotenv import load_dotenv
-
+load_dotenv()
 from .ocr import image_to_text
 from .embeddings import EmbeddingModel
 from .vectorstore import Document, FaissVectorStore

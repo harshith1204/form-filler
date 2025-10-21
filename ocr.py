@@ -6,6 +6,9 @@ from typing import List
 from PIL import Image, ImageOps
 import pytesseract
 
+from dotenv import load_dotenv
+load_dotenv()
+
 
 def _binarize(image: Image.Image) -> Image.Image:
     grayscale = image.convert("L")

@@ -6,6 +6,8 @@ from typing import List
 import numpy as np
 from fastembed import TextEmbedding
 
+from dotenv import load_dotenv
+load_dotenv()
 
 class EmbeddingModel:
     def __init__(self, model_name: str | None = None):

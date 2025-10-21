@@ -5,7 +5,8 @@ import os
 from typing import Any, Dict
 
 from groq import Groq
-
+from dotenv import load_dotenv
+load_dotenv()
 
 SYSTEM_JSON_EXTRACTOR = (
     "You are a meticulous information extraction assistant. "
@@ -19,7 +20,7 @@ class GroqJSONClient:
         self.api_key = api_key or os.getenv("GROQ_API_KEY")
         if not self.api_key:
             raise RuntimeError("GROQ_API_KEY not set")
-        self.model = model or os.getenv("GROQ_MODEL", "llama-3.1-70b-versatile")
+        self.model = model or os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
         self._client = Groq(api_key=self.api_key)
 
     def extract_json(self, ocr_text: str, json_schema: Dict[str, Any]) -> Dict[str, Any]:

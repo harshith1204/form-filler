@@ -7,6 +7,7 @@ from typing import Optional
 
 import click
 from dotenv import load_dotenv
+load_dotenv()
 from rich import print
 
 from .pipeline import OcrRagPipeline
