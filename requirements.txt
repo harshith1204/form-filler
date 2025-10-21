@@ -1,0 +1,13 @@
+click>=8.1.7
+Pillow>=10.4.0
+pytesseract>=0.3.10
+fastembed>=0.2.8
+faiss-cpu>=1.8.0.post1
+groq>=0.11.0
+pydantic>=2.7.0
+python-dotenv>=1.0.1
+tqdm>=4.66.4
+numpy>=1.26.0
+orjson>=3.10.3
+rich>=13.7.1
+
