@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Dict
+from typing import Any, Dict, List
+import re
 
 from groq import Groq
 from dotenv import load_dotenv
@@ -31,6 +32,65 @@ class GroqJSONClient:
             raise RuntimeError("GROQ_API_KEY not set")
         self.model = model or os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
         self._client = Groq(api_key=self.api_key)
+
+    def _build_monetary_context_windows(self, ocr_text: str, max_windows: int = 12) -> str:
+        """Extract small context windows around monetary keywords to disambiguate values.
+
+        We look for lines containing installment or enrollment keywords and include
+        the previous/next lines to provide local context to the LLM.
+        """
+        if not ocr_text:
+            return ""
+
+        lines = [ln.strip() for ln in ocr_text.splitlines()]
+        windows: List[str] = []
+        seen: set[str] = set()
+
+        inst_kw = [
+            "installment", "instalment", "per month", "monthly", "every month",
+            "denomination", "option", "plan amount", "scheme amount"
+        ]
+        enroll_kw = [
+            "enrollment", "enrolment", "registration", "joining",
+            "admin fee", "processing", "membership"
+        ]
+
+        def contains_kw(text: str, keywords: List[str]) -> bool:
+            t = text.lower()
+            return any(k in t for k in keywords)
+
+        for idx, line in enumerate(lines):
+            if contains_kw(line, inst_kw) or contains_kw(line, enroll_kw):
+                start = max(0, idx - 1)
+                end = min(len(lines), idx + 2)
+                snippet = " \n".join([ln for ln in lines[start:end] if ln])
+                if snippet and snippet not in seen:
+                    windows.append(snippet)
+                    seen.add(snippet)
+                    if len(windows) >= max_windows:
+                        break
+
+        # Fallback: include lines that have currency and per month
+        if not windows:
+            money_re = re.compile(r"(₹|rs\.?|inr)\s*\d", re.IGNORECASE)
+            for idx, line in enumerate(lines):
+                if money_re.search(line) and ("month" in line.lower() or "install" in line.lower()):
+                    start = max(0, idx - 1)
+                    end = min(len(lines), idx + 2)
+                    snippet = " \n".join([ln for ln in lines[start:end] if ln])
+                    if snippet and snippet not in seen:
+                        windows.append(snippet)
+                        seen.add(snippet)
+                        if len(windows) >= max_windows:
+                            break
+
+        if not windows:
+            return ""
+        header = (
+            "The following snippets are local contexts likely containing monetary fields. "
+            "Prefer values in these snippets for minimum_installment, maximum_installment, and enrollment_fee:"
+        )
+        return header + "\n\n- " + "\n- ".join(windows)
 
     def extract_json(
         self, 
@@ -63,10 +123,19 @@ class GroqJSONClient:
             "- scheme_name: Look for official plan name, often in headers or titles\n"
             "- duration_months: Extract number from phrases like '12 months', '11+1 months'\n"
             "- plan_type: Identify if it's 'Amount Plan', 'Gold Protection', or 'Installment'\n"
-            "- min/max installment: Extract numeric values, remove ₹ symbol\n"
+            "- min/max installment: Choose values near 'installment', 'per month', 'monthly'; use options list if provided\n"
+            "- enrollment_fee: Choose values near 'enrollment/registration/joining/admin'; map 'free' to 0\n"
             "- eligible_products: Look for mentions of Gold, Diamond, Silver\n"
             "- rules/procedures: Extract complete paragraphs explaining terms\n\n"
-            f"OCR Text:\n{ocr_text}\n\n"
+        )
+
+        # Add targeted context windows for monetary fields
+        monetary_context = self._build_monetary_context_windows(ocr_text)
+        if monetary_context:
+            user_prompt += monetary_context + "\n\n"
+
+        user_prompt += (
+            f"Full OCR Text (for reference if needed):\n{ocr_text}\n\n"
             "Return ONLY the JSON object with extracted data."
         )
         
