@@ -9,40 +9,36 @@ from PIL import Image
 
 from ocr import image_to_text
 from groq_client import GroqJSONClient
+from savings_scheme_schema import (
+    SAVINGS_SCHEME_SCHEMA,
+    get_extraction_instructions,
+    validate_extracted_data,
+)
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# Define the Plan Details Schema
-PLAN_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "scheme_name": {"type": "string"},
-        "short_name": {"type": "string"},
-        "business_name": {"type": "string"},
-        "store_name": {"type": "string"},
-        "duration_months": {"type": ["integer", "null"]},
-        "plan_type": {"type": "string", "enum": ["Amount", "Gold Protection", "Installment"]},
-        "minimum_installment": {"type": ["number", "null"]},
-        "maximum_installment": {"type": ["number", "null"]},
-        "enrollment_fee": {"type": ["number", "null"]},
-        "minimum_redemption_month": {"type": ["integer", "null"]},
-        "installment_gap": {"type": ["integer", "null"]},
-        "suggested_values": {"type": "string"},
-        "eligible_products": {"type": "array", "items": {"type": "string", "enum": ["Gold", "Diamond", "Silver"]}},
-        "description": {"type": "string"},
-        "about_the_plan": {"type": "string"},
-        "early_redemption_rules": {"type": "string"},
-        "foreclosure_rules": {"type": "string"},
-        "jeweller_benefit_structure": {"type": "string"},
-        "how_does_scheme_work": {"type": "string"},
-        "how_to_redeem": {"type": "string"}
-    }
-}
+# Use the enhanced schema
+PLAN_SCHEMA = SAVINGS_SCHEME_SCHEMA
 
 
-def extract_plan_from_image(image_file, lang: str = "eng", backend: str = "easyocr") -> Dict[str, Any]:
-    """Extract plan details from an uploaded image."""
+def extract_plan_from_image(
+    image_file, 
+    lang: str = "eng", 
+    backend: str = "easyocr",
+    use_enhanced_extraction: bool = True,
+) -> Dict[str, Any]:
+    """Extract plan details from an uploaded image with enhanced prompting.
+    
+    Args:
+        image_file: Uploaded image file
+        lang: OCR language code
+        backend: OCR backend ('easyocr' or 'tesseract')
+        use_enhanced_extraction: Use enhanced multi-step extraction (recommended)
+        
+    Returns:
+        Dict with success status, extracted data, validation results, and OCR text
+    """
     # Save uploaded file to temp location
     with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp_file:
         tmp_file.write(image_file.read())
@@ -52,20 +48,46 @@ def extract_plan_from_image(image_file, lang: str = "eng", backend: str = "easyo
         # Extract text using OCR
         ocr_text = image_to_text(tmp_path, lang=lang, backend=backend)
         
-        # Use Groq to extract structured data
+        if not ocr_text or len(ocr_text.strip()) < 10:
+            return {
+                "success": False,
+                "error": "OCR extracted insufficient text. Please upload a clearer image.",
+                "ocr_text": ocr_text,
+            }
+        
+        # Use Groq with enhanced prompting
         groq_client = GroqJSONClient()
-        plan_data = groq_client.extract_json(ocr_text, PLAN_SCHEMA)
+        
+        if use_enhanced_extraction:
+            # Enhanced extraction with detailed instructions
+            custom_instructions = get_extraction_instructions()
+            plan_data = groq_client.extract_json(
+                ocr_text, 
+                PLAN_SCHEMA,
+                custom_instructions=custom_instructions,
+            )
+        else:
+            # Standard extraction
+            plan_data = groq_client.extract_json(ocr_text, PLAN_SCHEMA)
+        
+        # Validate and clean the extracted data
+        validation_result = validate_extracted_data(plan_data)
         
         return {
-            "success": True,
-            "plan_data": plan_data,
-            "ocr_text": ocr_text
+            "success": validation_result["is_valid"],
+            "plan_data": validation_result["data"],
+            "ocr_text": ocr_text,
+            "warnings": validation_result["warnings"],
+            "errors": validation_result["errors"],
+            "validation_passed": validation_result["is_valid"],
         }
     except Exception as e:
         return {
             "success": False,
             "error": str(e),
-            "ocr_text": ""
+            "ocr_text": "",
+            "warnings": [],
+            "errors": [str(e)],
         }
     finally:
         # Clean up temp file
@@ -121,16 +143,33 @@ def display_plan_details(plan_data: Dict[str, Any], index: int):
 
 def main():
     st.set_page_config(
-        page_title="Plan Details Extractor",
-        page_icon="📄",
+        page_title="Savings Scheme Extractor",
+        page_icon="💎",
         layout="wide"
     )
     
-    st.title("📄 Plan Details Extractor")
+    st.title("💎 Jewellery Savings Scheme Extractor")
     st.markdown("""
-    Upload images containing plan details, and this tool will automatically extract 
-    structured information using OCR and AI-powered text extraction.
+    Upload images of jewellery savings scheme documents, and this tool will automatically extract 
+    structured information using advanced OCR and AI-powered analysis with enhanced prompting.
+    
+    **✨ Enhanced Features:**
+    - Specialized prompting for jewellery savings schemes
+    - Field-specific extraction with context awareness
+    - Automatic validation and data cleaning
+    - Multi-language OCR support
     """)
+    
+    # Show quick tips
+    with st.expander("💡 Tips for Best Results"):
+        st.markdown("""
+        1. **Image Quality**: Use clear, well-lit images with minimal blur
+        2. **Complete Document**: Ensure all pages/sections are captured
+        3. **Orientation**: Upload images in correct orientation
+        4. **Format**: PNG, JPG, or TIFF formats work best
+        5. **Resolution**: Higher resolution = better OCR accuracy
+        6. **Language**: Select correct language in sidebar
+        """)
     
     # Sidebar for configuration
     with st.sidebar:
@@ -149,18 +188,42 @@ def main():
             index=0,
             help="Choose OCR engine. EasyOCR is more accurate on photos and scans."
         )
+        
+        st.markdown("---")
+        use_enhanced = st.checkbox(
+            "Enhanced Extraction",
+            value=True,
+            help="Uses improved prompting and validation for better accuracy"
+        )
         st.markdown("### 📋 Extracted Fields")
         st.markdown("""
-        - Scheme Name
-        - Short Name
-        - Business Name
-        - Store Name
-        - Duration (months)
-        - Plan Type
-        - Installment Details
+        **Basic Information:**
+        - Scheme Name & Short Name
+        - Business & Store Name
+        
+        **Financial Details:**
+        - Duration & Plan Type
+        - Min/Max Installment
         - Enrollment Fee
-        - Redemption Rules
-        - And more...
+        
+        **Configuration:**
+        - Redemption Month
+        - Installment Gap
+        - Eligible Products
+        
+        **Rules & Procedures:**
+        - Redemption & Foreclosure Rules
+        - How Scheme Works
+        - Jeweller Benefits
+        """)
+        
+        st.markdown("---")
+        st.markdown("### ✨ Enhanced Features")
+        st.markdown("""
+        - Field-specific extraction hints
+        - Automated validation
+        - Data cleaning & normalization
+        - Confidence warnings
         """)
         
         # Check for API key
@@ -203,8 +266,13 @@ def main():
                     # Reset file pointer for processing
                     uploaded_file.seek(0)
                 
-                # Extract plan details
-                result = extract_plan_from_image(uploaded_file, lang=lang, backend=ocr_backend)
+                # Extract plan details with enhanced extraction
+                result = extract_plan_from_image(
+                    uploaded_file, 
+                    lang=lang, 
+                    backend=ocr_backend,
+                    use_enhanced_extraction=use_enhanced,
+                )
                 st.session_state.extraction_results.append(result)
                 
                 # Update progress
@@ -224,7 +292,19 @@ def main():
             
             # Display each plan
             for idx, result in enumerate(st.session_state.extraction_results):
-                if result.get("success"):
+                if result.get("success") or result.get("validation_passed") is False:
+                    # Show warnings if any
+                    if result.get("warnings"):
+                        with st.expander(f"⚠️ Warnings for Plan {idx + 1}"):
+                            for warning in result["warnings"]:
+                                st.warning(warning)
+                    
+                    # Show validation errors if any (but still display data)
+                    if result.get("errors") and not result.get("success"):
+                        with st.expander(f"❗ Validation Issues for Plan {idx + 1}"):
+                            for error in result["errors"]:
+                                st.error(error)
+                    
                     display_plan_details(result["plan_data"], idx)
                     
                     # Show OCR text in expander
