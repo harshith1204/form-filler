@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional, Tuple
+import re
 
 # Enhanced JSON Schema with descriptions and validation rules
 SAVINGS_SCHEME_SCHEMA = {
@@ -184,8 +185,17 @@ EXTRACTION GUIDELINES BY FIELD TYPE:
 2. FINANCIAL DETAILS
    - duration_months: Extract ONLY the number (12 from "12 months", "11+1", etc.)
    - plan_type: Match to: Amount Plan, Gold Protection, or Installment
-   - minimum/maximum_installment: Extract numeric value, remove ₹, Rs., commas
-   - enrollment_fee: One-time fee. Use 0 if explicitly stated as free, null if not mentioned
+   - minimum/maximum_installment:
+       • Look for words: "installment"/"instalment", "monthly", "advance", "subscription", "EMI"
+       • Prefer amounts with currency markers (₹, Rs., INR)
+       • If a range is given (e.g., "₹1,000 to ₹5,000" or "from ₹1,000 up to ₹5,000"), set min/max accordingly
+       • If only one amount is given for monthly installment, set both min and max to that value (fixed installment)
+       • Remove currency symbols and commas; return numbers only
+   - enrollment_fee:
+       • Synonyms: "enrollment/enrolment fee", "joining fee", "registration fee", "admission fee", "processing charges"
+       • If explicitly "no/zero/free/waived" → use 0
+       • If a one-time amount is mentioned with those terms → extract the numeric value
+       • If not mentioned at all → use null (do NOT confuse with making/VA charges or last-month benefits)
    - suggested_values: Common preset amounts (format as: "1000, 2000, 5000")
 
 3. CONFIGURATION
@@ -211,14 +221,159 @@ EXTRACTION TIPS:
 - If text mentions "11+1 months", duration = 12
 - Benefits are usually described in last month terms
 - Look for tables, bullet points, and numbered lists
+- Do not confuse discounts/benefits or making/VA charges with enrollment fee
 """
 
 
-def validate_extracted_data(data: Dict[str, Any]) -> Dict[str, Any]:
+def _to_number(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        trimmed = value.strip()
+        if not trimmed:
+            return None
+        # Remove currency markers and common clutter
+        cleaned = re.sub(r"[₹,]", "", trimmed, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\b(?:rs\.?|inr|/-)\b", "", cleaned, flags=re.IGNORECASE)
+        cleaned = cleaned.strip()
+        try:
+            return float(cleaned)
+        except ValueError:
+            # Try to extract first numeric sequence
+            m = re.search(r"\d+(?:\.\d+)?", cleaned)
+            if m:
+                try:
+                    return float(m.group(0))
+                except ValueError:
+                    return None
+    return None
+
+
+def _parse_numbers_from_csv(text: str) -> List[float]:
+    if not text:
+        return []
+    nums: List[float] = []
+    for part in re.split(r"[;,\s]+", text):
+        num = _to_number(part)
+        if num is not None:
+            nums.append(num)
+    return nums
+
+
+def _extract_range_amounts(text: str) -> Optional[Tuple[float, float]]:
+    if not text:
+        return None
+    patterns = [
+        r"(?:₹|rs\.?|inr)\s*([0-9][0-9,]*?(?:\.\d+)?)\s*(?:to|\-|–|—|up\s*to|upto)\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*?(?:\.\d+)?)",
+        r"from\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*?(?:\.\d+)?)\s*(?:to|\-|–|—|up\s*to|upto)\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*?(?:\.\d+)?)",
+    ]
+    for pat in patterns:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            a = _to_number(m.group(1))
+            b = _to_number(m.group(2))
+            if a is not None and b is not None:
+                lo, hi = (a, b) if a <= b else (b, a)
+                return lo, hi
+    return None
+
+
+def _extract_min_max_installment_from_text(text: str) -> Tuple[Optional[float], Optional[float]]:
+    if not text:
+        return None, None
+    # Look for explicit ranges first
+    range_res = _extract_range_amounts(text)
+    if range_res:
+        return range_res
+
+    # Minimum/maximum wording patterns
+    min_patterns = [
+        r"(?:minimum|min\.?|starts?\s*from|starting\s*at|from)\s*(?:monthly\s*)?(?:install?ment|instal?ment|advance|subscription)?s?\s*(?:of|:)?\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*?(?:\.\d+)?)",
+    ]
+    max_patterns = [
+        r"(?:maximum|max\.?|up\s*to|upto)\s*(?:monthly\s*)?(?:install?ment|instal?ment|advance|subscription)?s?\s*(?:of|:)?\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*?(?:\.\d+)?)",
+        r"(?:up\s*to|upto)\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*?(?:\.\d+)?)",
+    ]
+    min_val: Optional[float] = None
+    max_val: Optional[float] = None
+
+    for pat in min_patterns:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            min_val = _to_number(m.group(1))
+            break
+    for pat in max_patterns:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m:
+            max_val = _to_number(m.group(1))
+            break
+
+    if min_val is not None or max_val is not None:
+        return min_val, max_val
+
+    # Fallback: amounts near installment-like words
+    amounts: List[float] = []
+    for m in re.finditer(r"(?:₹|rs\.?|inr)\s*([0-9][0-9,]*?(?:\.\d+)?)", text, flags=re.IGNORECASE):
+        idx = m.start()
+        window_start = max(0, idx - 60)
+        window_end = idx + 60
+        window = text[window_start:window_end].lower()
+        if re.search(r"install?ment|instal?ment|advance|subscription|per\s*month|monthly", window):
+            num = _to_number(m.group(1))
+            if num is not None:
+                amounts.append(num)
+    if amounts:
+        return (min(amounts), max(amounts))
+
+    return None, None
+
+
+def _extract_enrollment_fee_from_text(text: str) -> Optional[float]:
+    if not text:
+        return None
+    lowered = text.lower()
+    # Free/waived patterns
+    free_patterns = [
+        r"no\s+(?:enrol?l?ment|registration|joining|admission|processing)\s+(?:fee|charge)s?",
+        r"(?:enrol?l?ment|registration|joining|admission)\s+(?:fee|charge)s?\s+(?:waived|free|not\s*applicable|n/\s*a)",
+        r"free\s+(?:enrol?l?ment|registration|joining)",
+        r"zero\s+(?:enrol?l?ment|registration|joining)\s+(?:fee|charge)s?",
+    ]
+    for pat in free_patterns:
+        if re.search(pat, lowered, flags=re.IGNORECASE):
+            return 0.0
+
+    # Amount pattern near fee synonyms, avoid recurring monthly fees
+    for m in re.finditer(
+        r"(?:one[-\s]?time\s+)?(?:enrol?l?ment|registration|joining|admission|processing)\s+(?:fee|charge)s?\s*(?:of|:)?\s*(?:₹|rs\.?|inr)?\s*([0-9][0-9,]*?(?:\.\d+)?)",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        span_end = m.end()
+        tail = text[span_end: span_end + 24].lower()
+        if re.search(r"per\s*month|/\s*month|monthly", tail):
+            continue
+        val = _to_number(m.group(1))
+        if val is not None:
+            return val
+    # Also accept explicit ₹0 near fee
+    for m in re.finditer(
+        r"(?:enrol?l?ment|registration|joining|admission)\s+(?:fee|charge)s?[^\n]{0,20}?(?:₹|rs\.?|inr)\s*0\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return 0.0
+    return None
+
+
+def validate_extracted_data(data: Dict[str, Any], ocr_text: Optional[str] = None) -> Dict[str, Any]:
     """Validate and post-process extracted data.
     
     Args:
         data: Raw extracted data from LLM
+        ocr_text: Optional raw OCR text for heuristic parsing when fields are missing
         
     Returns:
         Validated and cleaned data with warnings/errors if any
@@ -271,6 +426,66 @@ def validate_extracted_data(data: Dict[str, Any]) -> Dict[str, Any]:
         suggested = cleaned["suggested_values"]
         suggested = suggested.replace("₹", "").replace("Rs.", "").replace("Rs", "")
         cleaned["suggested_values"] = suggested.strip()
+        # Use suggested values to infer min/max if missing
+        nums = _parse_numbers_from_csv(cleaned["suggested_values"]) if isinstance(cleaned["suggested_values"], str) else []
+        if nums:
+            if cleaned.get("minimum_installment") in (None, ""):
+                cleaned["minimum_installment"] = float(min(nums))
+            if cleaned.get("maximum_installment") in (None, ""):
+                cleaned["maximum_installment"] = float(max(nums))
+
+    # Normalize numeric types for key fields if they arrived as strings
+    for key in ["minimum_installment", "maximum_installment", "enrollment_fee"]:
+        if key in cleaned and not isinstance(cleaned[key], (int, float)):
+            num_val = _to_number(cleaned[key])
+            cleaned[key] = num_val
+
+    # Heuristic extraction from text when still missing
+    if ocr_text:
+        combined_text = "\n".join(
+            [
+                ocr_text,
+                str(cleaned.get("description") or ""),
+                str(cleaned.get("about_the_plan") or ""),
+                str(cleaned.get("how_does_scheme_work") or ""),
+            ]
+        )
+        # Min/Max installments
+        if cleaned.get("minimum_installment") in (None, "") or cleaned.get("maximum_installment") in (None, ""):
+            min_install, max_install = _extract_min_max_installment_from_text(combined_text)
+            if cleaned.get("minimum_installment") in (None, "") and min_install is not None:
+                cleaned["minimum_installment"] = float(min_install)
+            if cleaned.get("maximum_installment") in (None, "") and max_install is not None:
+                cleaned["maximum_installment"] = float(max_install)
+            # If only one amount was confidently identified near installment wording, set both
+            if (
+                cleaned.get("minimum_installment") is not None
+                and cleaned.get("maximum_installment") is None
+            ):
+                cleaned["maximum_installment"] = float(cleaned["minimum_installment"]) 
+            if (
+                cleaned.get("maximum_installment") is not None
+                and cleaned.get("minimum_installment") is None
+            ):
+                cleaned["minimum_installment"] = float(cleaned["maximum_installment"]) 
+
+        # Enrollment fee
+        if cleaned.get("enrollment_fee") in (None, ""):
+            fee = _extract_enrollment_fee_from_text(combined_text)
+            if fee is not None:
+                cleaned["enrollment_fee"] = float(fee)
+
+    # Final sanity checks
+    if (
+        isinstance(cleaned.get("minimum_installment"), (int, float))
+        and isinstance(cleaned.get("maximum_installment"), (int, float))
+        and cleaned["minimum_installment"] > cleaned["maximum_installment"]
+    ):
+        # Swap to maintain logical order
+        cleaned["minimum_installment"], cleaned["maximum_installment"] = (
+            float(cleaned["maximum_installment"]),
+            float(cleaned["minimum_installment"]),
+        )
     
     return {
         "data": cleaned,
