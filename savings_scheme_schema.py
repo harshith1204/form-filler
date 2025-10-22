@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional, List
+import re
 
 # Enhanced JSON Schema with descriptions and validation rules
 SAVINGS_SCHEME_SCHEMA = {
@@ -184,8 +185,16 @@ EXTRACTION GUIDELINES BY FIELD TYPE:
 2. FINANCIAL DETAILS
    - duration_months: Extract ONLY the number (12 from "12 months", "11+1", etc.)
    - plan_type: Match to: Amount Plan, Gold Protection, or Installment
-   - minimum/maximum_installment: Extract numeric value, remove ₹, Rs., commas
-   - enrollment_fee: One-time fee. Use 0 if explicitly stated as free, null if not mentioned
+   - minimum/maximum_installment:
+     - Use ONLY amounts clearly tied to recurring payments (e.g., "per month", "monthly installment", "instalment", "every month")
+     - Prefer values near words like: minimum, maximum, starting at, upto, up to, options, denominations
+     - If the document lists installment options (e.g., 1000, 2000, 5000), set minimum_installment to the smallest option and maximum_installment to the largest
+     - IGNORE totals, maturity amounts, discounts, gifts, gold weight/rate, making/VA charges, and 11+1 month style expressions
+     - Extract numeric value only, remove ₹, Rs., INR, commas
+   - enrollment_fee:
+     - One-time joining/registration/enrolment/admin/processing/membership fee
+     - Treat phrases like "no registration fee", "free enrollment", "zero enrollment" as 0
+     - Use null if not mentioned; do NOT infer from other fees (e.g., making/VA charges)
    - suggested_values: Common preset amounts (format as: "1000, 2000, 5000")
 
 3. CONFIGURATION
@@ -211,14 +220,46 @@ EXTRACTION TIPS:
 - If text mentions "11+1 months", duration = 12
 - Benefits are usually described in last month terms
 - Look for tables, bullet points, and numbered lists
+
+CONTEXT PRIORITIZATION FOR MONETARY FIELDS:
+- When multiple numbers are present, choose values that co-occur with installment keywords within the same line or adjacent line
+- For minimum/maximum_installment, prefer numbers in the same list/table/line as "installment" or "per month"
+- For enrollment_fee, prefer numbers near: enrollment, registration, joining, admin, processing, membership; map "free" to 0
 """
 
 
-def validate_extracted_data(data: Dict[str, Any]) -> Dict[str, Any]:
+def _parse_numeric_list(text: str) -> List[float]:
+    pattern = re.compile(r"\d[\d,]*\.?\d*")
+    values: List[float] = []
+    for match in pattern.findall(text or ""):
+        num = match.replace(",", "")
+        try:
+            values.append(float(num))
+        except ValueError:
+            continue
+    return values
+
+
+def _value_near_keywords(value: float, text: str, keywords: List[str]) -> bool:
+    if not text:
+        return False
+    value_int = int(round(value))
+    plain = str(value_int)
+    with_commas = f"{value_int:,}"
+    pattern = re.compile(rf"(.{{0,80}})({re.escape(plain)}|{re.escape(with_commas)})(.{{0,80}})", re.IGNORECASE)
+    for m in pattern.finditer(text):
+        window = (m.group(1) + m.group(2) + m.group(3)).lower()
+        if any(k in window for k in keywords):
+            return True
+    return False
+
+
+def validate_extracted_data(data: Dict[str, Any], ocr_text: Optional[str] = None) -> Dict[str, Any]:
     """Validate and post-process extracted data.
     
     Args:
         data: Raw extracted data from LLM
+        ocr_text: Full OCR text for context-aware validation and normalization
         
     Returns:
         Validated and cleaned data with warnings/errors if any
@@ -271,6 +312,56 @@ def validate_extracted_data(data: Dict[str, Any]) -> Dict[str, Any]:
         suggested = cleaned["suggested_values"]
         suggested = suggested.replace("₹", "").replace("Rs.", "").replace("Rs", "")
         cleaned["suggested_values"] = suggested.strip()
+        # If min/max are missing, derive from suggested values
+        if cleaned.get("minimum_installment") in (None, 0) or cleaned.get("maximum_installment") in (None, 0):
+            nums = _parse_numeric_list(suggested)
+            if nums:
+                if cleaned.get("minimum_installment") in (None, 0):
+                    cleaned["minimum_installment"] = float(min(nums))
+                if cleaned.get("maximum_installment") in (None, 0):
+                    cleaned["maximum_installment"] = float(max(nums))
+
+    # Enrollment fee normalization from OCR context
+    if cleaned.get("enrollment_fee") is None and ocr_text:
+        text_lower = ocr_text.lower()
+        if any(phrase in text_lower for phrase in [
+            "no registration fee",
+            "no enrolment fee",
+            "no enrollment fee",
+            "free enrollment",
+            "free enrolment",
+            "zero enrollment",
+            "zero enrolment",
+            "no joining fee",
+        ]):
+            cleaned["enrollment_fee"] = 0.0
+
+    # Context-aware sanity checks for monetary fields
+    if ocr_text:
+        installment_keywords = [
+            "installment", "instalment", "per month", "monthly", "every month", "denomination", "option"
+        ]
+        enrollment_keywords = [
+            "enrollment", "enrolment", "registration", "joining", "admin fee", "processing", "membership"
+        ]
+
+        if isinstance(cleaned.get("minimum_installment"), (int, float)):
+            if not _value_near_keywords(float(cleaned["minimum_installment"]), ocr_text, installment_keywords):
+                warnings.append(
+                    "minimum_installment not found near installment keywords in OCR text; please verify"
+                )
+
+        if isinstance(cleaned.get("maximum_installment"), (int, float)):
+            if not _value_near_keywords(float(cleaned["maximum_installment"]), ocr_text, installment_keywords):
+                warnings.append(
+                    "maximum_installment not found near installment keywords in OCR text; please verify"
+                )
+
+        if isinstance(cleaned.get("enrollment_fee"), (int, float)) and cleaned.get("enrollment_fee") not in (None, 0):
+            if not _value_near_keywords(float(cleaned["enrollment_fee"]), ocr_text, enrollment_keywords):
+                warnings.append(
+                    "enrollment_fee not found near enrollment/registration keywords in OCR text; please verify"
+                )
     
     return {
         "data": cleaned,
