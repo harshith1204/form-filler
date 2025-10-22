@@ -70,8 +70,8 @@ def extract_plan_from_image(
             # Standard extraction
             plan_data = groq_client.extract_json(ocr_text, PLAN_SCHEMA)
         
-        # Validate and clean the extracted data
-        validation_result = validate_extracted_data(plan_data)
+        # Validate and clean the extracted data (context-aware with OCR text)
+        validation_result = validate_extracted_data(plan_data, ocr_text=ocr_text)
         
         return {
             "success": validation_result["is_valid"],
